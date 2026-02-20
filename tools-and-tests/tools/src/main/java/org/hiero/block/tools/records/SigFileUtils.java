@@ -7,14 +7,23 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.HexFormat;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Utility class for handling signature files and RSA signature verification.
  */
 public class SigFileUtils {
+    private static final Pattern RECORD_DIR_PATTERN = Pattern.compile("^record(\\d+)\\.(\\d+)\\.(\\d+)$");
     /**
      * Extract the node account number from a signature file path.
-     * Expected filename format: node_0.0.X.rcd_sig
+     *
+     * <p>Supported formats:
+     * <ul>
+     *     <li><b>Historical download naming</b>: {@code *node_0.0.X.rcd_sig}</li>
+     *     <li><b>Local node naming</b>: {@code <timestamp>.rcd_sig} where the node account is inferred from a parent
+     *     directory named like {@code recordS.R.N} (we return {@code N}).</li>
+     * </ul>
      *
      * @param path the signature file path
      * @return the parsed node account number, or null if it cannot be determined
@@ -23,12 +32,27 @@ public class SigFileUtils {
         final String fileName = path.getFileName().toString();
         final String prefix = "node_0.0.";
         final int idx = fileName.indexOf(prefix);
-        if (idx < 0) throw new RuntimeException("Invalid signature file name: " + fileName);
-        int start = idx + prefix.length();
-        int end = fileName.indexOf('.', start);
-        if (end < 0) end = fileName.length();
-        final String accountNumStr = fileName.substring(start, end);
-        return Integer.parseInt(accountNumStr);
+        if (idx >= 0) {
+            int start = idx + prefix.length();
+            int end = fileName.indexOf('.', start);
+            if (end < 0) end = fileName.length();
+            final String accountNumStr = fileName.substring(start, end);
+            return Integer.parseInt(accountNumStr);
+        }
+
+        // Local node runs often name signature files without node id (e.g. "2026-02-02T...Z.rcd_sig").
+        // In that case, infer node account from a parent directory like "record11.12.3" (return 3).
+        Path p = path.getParent();
+        while (p != null) {
+            final String dirName = p.getFileName() == null ? "" : p.getFileName().toString();
+            final Matcher m = RECORD_DIR_PATTERN.matcher(dirName);
+            if (m.matches()) {
+                return Integer.parseInt(m.group(3));
+            }
+            p = p.getParent();
+        }
+
+        throw new RuntimeException("Invalid signature file name: " + fileName);
     }
 
     /**

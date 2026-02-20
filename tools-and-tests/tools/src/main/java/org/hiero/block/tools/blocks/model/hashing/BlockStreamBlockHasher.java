@@ -3,14 +3,12 @@ package org.hiero.block.tools.blocks.model.hashing;
 
 import static org.hiero.block.tools.blocks.model.hashing.HashingUtils.*;
 
-import com.hedera.hapi.block.stream.experimental.Block;
-import com.hedera.hapi.block.stream.experimental.BlockFooter;
-import com.hedera.hapi.block.stream.experimental.BlockItem;
-import com.hedera.hapi.block.stream.experimental.FilteredItemHash;
+import com.hedera.hapi.block.stream.experimental.*;
 import com.hedera.hapi.block.stream.output.BlockHeader;
 import com.hedera.hapi.node.base.Timestamp;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import java.security.MessageDigest;
+import java.util.HexFormat;
 import org.hiero.block.tools.utils.Sha384;
 
 /**
@@ -107,6 +105,8 @@ public class BlockStreamBlockHasher {
         }
         // get consensus timestamp hash
         final Timestamp consensusTimestamp = blockHeader.blockTimestampOrThrow();
+        final byte[] consensusTimestampBytes = Timestamp.PROTOBUF.toBytes(consensusTimestamp).toByteArray();
+        final byte[] consensusTimestampLeafHash = hashLeaf(Sha384.sha384Digest(), consensusTimestampBytes);
         // get previous block hash
         final byte[] previousBlockHash = blockFooter.previousBlockRootHash().toByteArray();
         // get state root hash, treating missing state root as zero hash
@@ -141,11 +141,16 @@ public class BlockStreamBlockHasher {
                 case BLOCK_PROOF -> {} // ignore, not hashed as it proves the hash so can't be part of it
             }
         }
+        final byte[] outputItemsRootHash = outputItemsHasher.computeRootHash();
+        System.out.println("BlockStreamBlockHasher: consensusTimestampLeafHash="
+                + HexFormat.of().formatHex(consensusTimestampLeafHash)
+                + " outputItemsRootHash="
+                + HexFormat.of().formatHex(outputItemsRootHash));
         // combine all the merkle tree roots and other block data into final block hash
         // spotless:off
         // Code here won't be formatted by Spotless, Spotless makes it less readable
         return hashInternalNode(digest,
-            hashLeaf(digest, Timestamp.PROTOBUF.toBytes(consensusTimestamp).toByteArray()),
+            consensusTimestampLeafHash,
             hashInternalNode(digest,
                 hashInternalNode(digest,
                     hashInternalNode(digest,
@@ -161,7 +166,7 @@ public class BlockStreamBlockHasher {
                     hashInternalNode(digest,
                         hashInternalNode(digest,
                             inputItemsHasher.computeRootHash(),
-                            outputItemsHasher.computeRootHash()
+                            outputItemsRootHash
                         ),
                         hashInternalNode(digest,
                             stateChangeItemsHasher.computeRootHash(),

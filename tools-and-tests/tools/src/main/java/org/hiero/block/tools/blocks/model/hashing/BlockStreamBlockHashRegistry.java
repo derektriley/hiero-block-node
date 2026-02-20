@@ -31,10 +31,21 @@ public class BlockStreamBlockHashRegistry implements AutoCloseable {
         try {
             randomAccessFile = new RandomAccessFile(blockHashesFilePath.toFile(), "rw");
             if (Files.exists(blockHashesFilePath)) {
-                // compute the highestBlockNumberStored based on file size
-                highestBlockNumberStored = (randomAccessFile.length() / Sha384.SHA_384_HASH_SIZE) - 1;
-                // read mostRecentBlockHash
-                mostRecentBlockHash = getBlockHash(highestBlockNumberStored);
+                final long length = randomAccessFile.length();
+                if (length == 0) {
+                    // Empty registry (freshly created or truncated)
+                    highestBlockNumberStored = -1;
+                    mostRecentBlockHash = HashingUtils.EMPTY_TREE_HASH.clone();
+                } else {
+                    if (length % Sha384.SHA_384_HASH_SIZE != 0) {
+                        throw new IllegalStateException("Corrupt block hash registry file (length " + length
+                                + " is not a multiple of " + Sha384.SHA_384_HASH_SIZE + "): " + blockHashesFilePath);
+                    }
+                    // compute the highestBlockNumberStored based on file size
+                    highestBlockNumberStored = (length / Sha384.SHA_384_HASH_SIZE) - 1;
+                    // read mostRecentBlockHash
+                    mostRecentBlockHash = getBlockHash(highestBlockNumberStored);
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -58,6 +69,7 @@ public class BlockStreamBlockHashRegistry implements AutoCloseable {
             randomAccessFile.seek(blockNumber * Sha384.SHA_384_HASH_SIZE);
             randomAccessFile.write(blockHash);
             highestBlockNumberStored = blockNumber;
+            mostRecentBlockHash = blockHash.clone();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

@@ -3,23 +3,26 @@ package org.hiero.block.tools.blocks;
 
 import static org.hiero.block.tools.blocks.model.hashing.BlockStreamBlockHasher.hashBlock;
 import static org.hiero.block.tools.blocks.model.hashing.HashingUtils.EMPTY_TREE_HASH;
-import static org.hiero.block.tools.mirrornode.DayBlockInfo.loadDayBlockInfoMap;
 import static org.hiero.block.tools.records.RecordFileDates.FIRST_BLOCK_TIME_INSTANT;
 
 import com.hedera.hapi.block.stream.Block;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
 import org.hiero.block.tools.blocks.model.BlockArchiveType;
 import org.hiero.block.tools.blocks.model.BlockWriter;
 import org.hiero.block.tools.blocks.model.hashing.BlockStreamBlockHashRegistry;
@@ -30,9 +33,10 @@ import org.hiero.block.tools.days.model.TarZstdDayReaderUsingExec;
 import org.hiero.block.tools.days.model.TarZstdDayUtils;
 import org.hiero.block.tools.metadata.MetadataFiles;
 import org.hiero.block.tools.mirrornode.BlockTimeReader;
-import org.hiero.block.tools.mirrornode.DayBlockInfo;
+import org.hiero.block.tools.records.RecordFileUtils;
 import org.hiero.block.tools.records.model.parsed.ParsedRecordBlock;
 import org.hiero.block.tools.records.model.parsed.RecordBlockConverter;
+import org.hiero.block.tools.records.model.unparsed.InMemoryFile;
 import org.hiero.block.tools.records.model.unparsed.UnparsedRecordBlock;
 import org.hiero.block.tools.utils.PrettyPrint;
 import org.jspecify.annotations.NonNull;
@@ -97,9 +101,15 @@ public class ToWrappedBlocksCommand implements Runnable {
     public void run() {
         // create an output directory if it does not exist
         try {
+            final boolean outputDirAlreadyExists = Files.exists(outputBlocksDir);
             Files.createDirectories(outputBlocksDir);
-            System.out.println(
-                    Ansi.AUTO.string("@|yellow Created new output directory:|@ " + outputBlocksDir.toAbsolutePath()));
+            if (outputDirAlreadyExists) {
+                System.out.println(
+                        Ansi.AUTO.string("@|yellow Using output directory:|@ " + outputBlocksDir.toAbsolutePath()));
+            } else {
+                System.out.println(
+                        Ansi.AUTO.string("@|yellow Created new output directory:|@ " + outputBlocksDir.toAbsolutePath()));
+            }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -126,10 +136,13 @@ public class ToWrappedBlocksCommand implements Runnable {
         // get Archive type
         final BlockArchiveType archiveType =
                 unzipped ? BlockArchiveType.INDIVIDUAL_FILES : BlockArchiveType.UNCOMPRESSED_ZIP;
-        // check we have a blockTimesFile
-        if (!Files.exists(blockTimesFile) || !Files.exists(dayBlocksFile)) {
+        final boolean hasRcdInputs = containsRecordFiles(compressedDaysDir);
+
+        // If we're reading historical tar.zstd day files, we need mirror-node metadata files.
+        // If we're reading local .rcd/.rcd.gz files directly, we do not.
+        if (!hasRcdInputs && (!Files.exists(blockTimesFile) || !Files.exists(dayBlocksFile))) {
             System.err.println("""
-                Missing the data/block_times.bin or day_blocks.json data from mirror node.
+                Missing the metadata/block_times.bin or metadata/day_blocks.json data from mirror node.
                 Please use these commands to download:
                    mirror fetchRecordsCsv
                    mirror extractBlockTimes
@@ -137,56 +150,20 @@ public class ToWrappedBlocksCommand implements Runnable {
                 """);
             System.exit(1);
         }
-        // load day block info map
-        final Map<LocalDate, DayBlockInfo> dayMap = loadDayBlockInfoMap(dayBlocksFile);
 
-        // load block times
-        try (final BlockTimeReader blockTimeReader = new BlockTimeReader(blockTimesFile);
-                // BlockStreamBlockHashRegistry for storing block hashes
-                final BlockStreamBlockHashRegistry blockRegistry =
-                        new BlockStreamBlockHashRegistry(outputBlocksDir.resolve("blockStreamBlockHashes.bin"))) {
+        // BlockStreamBlockHashRegistry for storing block hashes (used for resume + previous hash chaining)
+        try (final BlockStreamBlockHashRegistry blockRegistry =
+                new BlockStreamBlockHashRegistry(outputBlocksDir.resolve("blockStreamBlockHashes.bin"))) {
             // get the most recent block number from BlockStreamBlockHashRegistry
             long highestStoredBlockNumber = blockRegistry.highestBlockNumberStored();
             System.out.println(Ansi.AUTO.string("@|yellow Starting from block:|@ " + highestStoredBlockNumber + " @|"));
-            // Print highest stored block time
-            final Instant highestStoredBlockTime = highestStoredBlockNumber == -1
-                    ? FIRST_BLOCK_TIME_INSTANT
-                    : blockTimeReader.getBlockInstant(highestStoredBlockNumber);
-            System.out.println(Ansi.AUTO.string("@|yellow Starting at time:|@ " + highestStoredBlockTime + " @|"));
 
             // compute the block to start processing at
             final long startBlock = highestStoredBlockNumber == -1 ? 0 : highestStoredBlockNumber + 1;
             System.out.println(Ansi.AUTO.string("@|yellow Starting from block number:|@ " + startBlock));
 
-            // compute the day that the startBlock is part of
-            final LocalDateTime startBlockDateTime = blockTimeReader.getBlockLocalDateTime(startBlock);
-            final LocalDate startBlockDate = startBlockDateTime.toLocalDate();
-            System.out.println(Ansi.AUTO.string("@|yellow Starting from day:|@ " + startBlockDate));
-
-            // load day paths from the input directory, filtering to just ones newer than the startBlockDate and sorting
-            final List<Path> dayPaths = TarZstdDayUtils.sortedDayPaths(new File[] {compressedDaysDir.toFile()}).stream()
-                    .filter(p -> {
-                        final LocalDate fileDate = dayPathToLocalDate(p);
-                        return fileDate.isEqual(startBlockDate) || fileDate.isAfter(startBlockDate);
-                    })
-                    .sorted(Comparator.comparingLong(p -> dayPathToLocalDate(p).toEpochDay()))
-                    .toList();
-            // print range of days to be processed
-            if (dayPaths.isEmpty()) {
-                System.out.println(Ansi.AUTO.string("@|yellow No day files to process after:|@ " + startBlockDate));
-                return;
-            } else {
-                System.out.println(Ansi.AUTO.string("@|yellow Processing day files from|@ "
-                        + dayPathToLocalDate(dayPaths.getFirst())
-                        + " @|yellow to|@ "
-                        + dayPathToLocalDate(dayPaths.getLast())));
-            }
-
             // Progress tracking setup
             final long startNanos = System.nanoTime();
-            // Calculate total blocks to process from the last day's info
-            final DayBlockInfo lastDayInfo = dayMap.get(dayPathToLocalDate(dayPaths.getLast()));
-            final long totalBlocksToProcess = lastDayInfo != null ? lastDayInfo.lastBlockNumber - startBlock + 1 : 0;
             final AtomicLong blocksProcessed = new AtomicLong(0);
             // Track last block time for speed calculation
             final AtomicReference<Instant> lastSpeedCalcBlockTime = new AtomicReference<>();
@@ -228,107 +205,230 @@ public class ToWrappedBlocksCommand implements Runnable {
 
             // track the block number we are working on, atomic as we want to update this global state from lambdas
             final AtomicLong blockCounter = new AtomicLong(startBlock);
-            // Iterate over all the days to convert. We have to convert in order and sequentially as we are building new
-            // ordered blockchains
-            for (final Path dayPath : dayPaths) {
-                final LocalDate dayDate = dayPathToLocalDate(dayPath);
-                long currentBlockNumberBeingRead = dayMap.get(dayDate).firstBlockNumber;
-                System.out.println(Ansi.AUTO.string("\n@|yellow Starting processing day:|@ " + dayPath
-                        + " @|yellow at block:|@ " + currentBlockNumberBeingRead + " @|"));
-                if (currentBlockNumberBeingRead > startBlock) {
-                    // double-check blockCounter is in sync
-                    if (blockCounter.get() != currentBlockNumberBeingRead) {
-                        throw new RuntimeException("Block counter out of sync with day block number for " + dayDate
-                                + ": " + blockCounter.get() + " != " + currentBlockNumberBeingRead);
+            final long totalBlocksToProcess;
+            if (hasRcdInputs) {
+                final List<UnparsedRecordBlock> recordBlocks = loadRecordBlocksFromDirectory(compressedDaysDir).stream()
+                        .sorted(Comparator.comparing(UnparsedRecordBlock::recordFileTime))
+                        .toList();
+                if (recordBlocks.isEmpty()) {
+                    System.out.println(Ansi.AUTO.string("@|yellow No .rcd/.rcd.gz record blocks to process in:|@ "
+                            + compressedDaysDir.toAbsolutePath()));
+                    return;
+                }
+                System.out.println(Ansi.AUTO.string("@|yellow Processing .rcd/.rcd.gz record blocks from|@ "
+                        + recordBlocks.getFirst().recordFileTime()
+                        + " @|yellow to|@ "
+                        + recordBlocks.getLast().recordFileTime()));
+                totalBlocksToProcess = Math.max(0, recordBlocks.size() - startBlock);
+                for (final UnparsedRecordBlock unparsedBlock : recordBlocks) {
+                    final Path sourcePath = unparsedBlock.primaryRecordFile().path();
+                    try {
+                        final ParsedRecordBlock recordBlock = unparsedBlock.parse();
+                        // Local record streams may set RecordStreamFile.blockNumber() to a non-sequential or constant
+                        // value (e.g. node-related). For local conversion we always assign sequential block numbers.
+                        final long blockNum = blockCounter.getAndIncrement();
+                        // resume support:
+                        // - if record files contain block numbers, skip anything already processed
+                        // - if record files do not contain block numbers, rely on sequential numbering (blockCounter)
+                        if (blockNum <= highestStoredBlockNumber) {
+                            continue;
+                        }
+                        // use the record block's own time (local runs won't have mirror-node block_times.bin)
+                        final Instant blockTime = recordBlock.blockTime();
+                        final byte[] previousBlockHash =
+                                blockNum == 0 ? EMPTY_TREE_HASH : blockRegistry.mostRecentBlockHash();
+                        final com.hedera.hapi.block.stream.experimental.Block wrappedExp = RecordBlockConverter.toBlock(
+                                recordBlock,
+                                blockNum,
+                                previousBlockHash,
+                                streamingHasher.computeRootHash(),
+                                addressBookRegistry.getAddressBookForBlock(blockTime));
+
+                        // Convert experimental Block to stable Block for storage APIs
+                        // TODO this will slow things down and can be deleted once above is fixed
+                        final com.hedera.pbj.runtime.io.buffer.Bytes protoBytes =
+                                com.hedera.hapi.block.stream.experimental.Block.PROTOBUF.toBytes(wrappedExp);
+                        final Block wrapped = Block.PROTOBUF.parse(protoBytes);
+                        // write the wrapped block to the output directory using the selected archive type
+                        try {
+                            BlockWriter.writeBlock(outputBlocksDir, wrapped, archiveType);
+                        } catch (IOException e) {
+                            PrettyPrint.clearProgress();
+                            System.err.println("Failed writing block " + blockNum + ": " + e.getMessage());
+                            e.printStackTrace();
+                            System.exit(1);
+                        }
+                        // add block hash to merkle tree hashers
+                        final byte[] blockStreamBlockHash = hashBlock(wrappedExp, streamingHasher.computeRootHash());
+                        streamingHasher.addNodeByHash(blockStreamBlockHash);
+                        inMemoryTreeHasher.addNodeByHash(blockStreamBlockHash);
+                        // add the block hash to the registry
+                        blockRegistry.addBlock(blockNum, blockStreamBlockHash);
+
+                        printUpdatedProgress(
+                                recordBlock,
+                                blocksProcessed,
+                                lastSpeedCalcBlockTime,
+                                lastSpeedCalcRealTimeNanos,
+                                blockNum,
+                                startNanos,
+                                totalBlocksToProcess,
+                                lastReportedMinute);
+                    } catch (Exception ex) {
+                        PrettyPrint.clearProgress();
+                        System.err.println("Failed processing record block in " + sourcePath + ": " + ex.getMessage());
+                        ex.printStackTrace();
+                        addressBookRegistry.saveAddressBookRegistryToJsonFile(addressBookFile);
+                        System.exit(1);
                     }
                 }
-                // read the record stream blocks from the day tar.zstd file
-                try (Stream<UnparsedRecordBlock> stream = TarZstdDayReaderUsingExec.streamTarZstd(dayPath)) {
-                    stream
-                            // filter out blocks we have already processed, only leaving newer blocks
-                            .filter(recordBlock -> recordBlock.recordFileTime().isAfter(highestStoredBlockTime))
-                            // parse each record block
-                            .map(UnparsedRecordBlock::parse)
-                            .forEach(recordBlock -> {
-                                try {
-                                    final long blockNum = blockCounter.getAndIncrement();
-                                    // double-check the blockNum matches one from recordBlock
-                                    final long blockNumberFromRecordFile = recordBlock
-                                            .recordFile()
-                                            .recordStreamFile()
-                                            .blockNumber();
-                                    if (blockNumberFromRecordFile > 0 && blockNum != blockNumberFromRecordFile) {
-                                        throw new RuntimeException("Block number mismatch at "
-                                                + recordBlock.blockTime()
-                                                + " in "
-                                                + dayPath
-                                                + ": computed blockNum "
-                                                + blockNum
-                                                + " != record file block number "
-                                                + blockNumberFromRecordFile);
-                                    }
-                                    // get the block time
-                                    final Instant blockTime = blockTimeReader.getBlockInstant(blockNum);
-                                    // Convert record file block to wrapped block.
-                                    // For block 0, use EMPTY_TREE_HASH for previous block hash since there's no
-                                    // previous block. The streamingHasher.computeRootHash() already returns
-                                    // EMPTY_TREE_HASH when empty, so allBlocksMerkleTreeRootHash is handled.
-                                    // TODO we need to get rid of experimental block, I added experimental to
-                                    //  change API locally, We need to push those changes up stream to HAPI lib then
-                                    //  pull latest.
-                                    final byte[] previousBlockHash =
-                                            blockNum == 0 ? EMPTY_TREE_HASH : blockRegistry.mostRecentBlockHash();
-                                    final com.hedera.hapi.block.stream.experimental.Block wrappedExp =
-                                            RecordBlockConverter.toBlock(
-                                                    recordBlock,
-                                                    blockNum,
-                                                    previousBlockHash,
-                                                    streamingHasher.computeRootHash(),
-                                                    addressBookRegistry.getAddressBookForBlock(blockTime));
+            } else {
+                // tar.zstd "day" input mode: requires block_times.bin + day_blocks.json
+                final Map<LocalDate, org.hiero.block.tools.mirrornode.DayBlockInfo> dayMap =
+                        org.hiero.block.tools.mirrornode.DayBlockInfo.loadDayBlockInfoMap(dayBlocksFile);
+                try (final BlockTimeReader blockTimeReader = new BlockTimeReader(blockTimesFile)) {
+                    // Print highest stored block time
+                    final Instant highestStoredBlockTime = highestStoredBlockNumber == -1
+                            ? FIRST_BLOCK_TIME_INSTANT
+                            : blockTimeReader.getBlockInstant(highestStoredBlockNumber);
+                    System.out.println(
+                            Ansi.AUTO.string("@|yellow Starting at time:|@ " + highestStoredBlockTime + " @|"));
+                    // compute the day that the startBlock is part of
+                    final LocalDateTime startBlockDateTime = blockTimeReader.getBlockLocalDateTime(startBlock);
+                    final LocalDate startBlockDate = startBlockDateTime.toLocalDate();
+                    System.out.println(Ansi.AUTO.string("@|yellow Starting from day:|@ " + startBlockDate));
 
-                                    // Convert experimental Block to stable Block for storage APIs
-                                    // TODO this will slow things down and can be deleted once above is fixed
-                                    final com.hedera.pbj.runtime.io.buffer.Bytes protoBytes =
-                                            com.hedera.hapi.block.stream.experimental.Block.PROTOBUF.toBytes(
-                                                    wrappedExp);
-                                    final Block wrapped = Block.PROTOBUF.parse(protoBytes);
-                                    // write the wrapped block to the output directory using the selected archive type
+                    // load day paths from the input directory, filtering to just ones newer than the startBlockDate and
+                    // sorting
+                    final List<Path> dayPaths =
+                            TarZstdDayUtils.sortedDayPaths(new File[] {compressedDaysDir.toFile()}).stream()
+                                    .filter(p -> {
+                                        final LocalDate fileDate = dayPathToLocalDate(p);
+                                        return fileDate.isEqual(startBlockDate) || fileDate.isAfter(startBlockDate);
+                                    })
+                                    .sorted(Comparator.comparingLong(p -> dayPathToLocalDate(p).toEpochDay()))
+                                    .toList();
+                // print range of days to be processed
+                if (dayPaths.isEmpty()) {
+                    System.out.println(Ansi.AUTO.string("@|yellow No day files to process after:|@ " + startBlockDate));
+                    return;
+                } else {
+                    System.out.println(Ansi.AUTO.string("@|yellow Processing day files from|@ "
+                            + dayPathToLocalDate(dayPaths.getFirst())
+                            + " @|yellow to|@ "
+                            + dayPathToLocalDate(dayPaths.getLast())));
+                }
+
+                // Calculate total blocks to process from the last day's info
+                final org.hiero.block.tools.mirrornode.DayBlockInfo lastDayInfo =
+                        dayMap.get(dayPathToLocalDate(dayPaths.getLast()));
+                totalBlocksToProcess = lastDayInfo != null ? lastDayInfo.lastBlockNumber - startBlock + 1 : 0;
+
+                // Iterate over all the days to convert. We have to convert in order and sequentially as we are building
+                // new ordered blockchains
+                for (final Path dayPath : dayPaths) {
+                    final LocalDate dayDate = dayPathToLocalDate(dayPath);
+                    long currentBlockNumberBeingRead = dayMap.get(dayDate).firstBlockNumber;
+                    System.out.println(Ansi.AUTO.string("\n@|yellow Starting processing day:|@ " + dayPath
+                            + " @|yellow at block:|@ " + currentBlockNumberBeingRead + " @|"));
+                    if (currentBlockNumberBeingRead > startBlock) {
+                        // double-check blockCounter is in sync
+                        if (blockCounter.get() != currentBlockNumberBeingRead) {
+                            throw new RuntimeException("Block counter out of sync with day block number for " + dayDate
+                                    + ": " + blockCounter.get() + " != " + currentBlockNumberBeingRead);
+                        }
+                    }
+                    // read the record stream blocks from the day tar.zstd file
+                    try (Stream<UnparsedRecordBlock> stream = TarZstdDayReaderUsingExec.streamTarZstd(dayPath)) {
+                        stream
+                                // filter out blocks we have already processed, only leaving newer blocks
+                                .filter(recordBlock -> recordBlock.recordFileTime().isAfter(highestStoredBlockTime))
+                                // parse each record block
+                                .map(UnparsedRecordBlock::parse)
+                                .forEach(recordBlock -> {
                                     try {
-                                        BlockWriter.writeBlock(outputBlocksDir, wrapped, archiveType);
-                                    } catch (IOException e) {
+                                        final long blockNum = blockCounter.getAndIncrement();
+                                        // double-check the blockNum matches one from recordBlock
+                                        final long blockNumberFromRecordFile = recordBlock
+                                                .recordFile()
+                                                .recordStreamFile()
+                                                .blockNumber();
+                                        if (blockNumberFromRecordFile > 0 && blockNum != blockNumberFromRecordFile) {
+                                            throw new RuntimeException("Block number mismatch at "
+                                                    + recordBlock.blockTime()
+                                                    + " in "
+                                                    + dayPath
+                                                    + ": computed blockNum "
+                                                    + blockNum
+                                                    + " != record file block number "
+                                                    + blockNumberFromRecordFile);
+                                        }
+                                        // get the block time
+                                        final Instant blockTime = blockTimeReader.getBlockInstant(blockNum);
+                                        // Convert record file block to wrapped block.
+                                        // For block 0, use EMPTY_TREE_HASH for previous block hash since there's no
+                                        // previous block. The streamingHasher.computeRootHash() already returns
+                                        // EMPTY_TREE_HASH when empty, so allBlocksMerkleTreeRootHash is handled.
+                                        // TODO we need to get rid of experimental block, I added experimental to
+                                        //  change API locally, We need to push those changes up stream to HAPI lib then
+                                        //  pull latest.
+                                        final byte[] previousBlockHash =
+                                                blockNum == 0 ? EMPTY_TREE_HASH : blockRegistry.mostRecentBlockHash();
+                                        final com.hedera.hapi.block.stream.experimental.Block wrappedExp =
+                                                RecordBlockConverter.toBlock(
+                                                        recordBlock,
+                                                        blockNum,
+                                                        previousBlockHash,
+                                                        streamingHasher.computeRootHash(),
+                                                        addressBookRegistry.getAddressBookForBlock(blockTime));
+
+                                        // Convert experimental Block to stable Block for storage APIs
+                                        // TODO this will slow things down and can be deleted once above is fixed
+                                        final com.hedera.pbj.runtime.io.buffer.Bytes protoBytes =
+                                                com.hedera.hapi.block.stream.experimental.Block.PROTOBUF.toBytes(
+                                                        wrappedExp);
+                                        final Block wrapped = Block.PROTOBUF.parse(protoBytes);
+                                        // write the wrapped block to the output directory using the selected archive
+                                        // type
+                                        try {
+                                            BlockWriter.writeBlock(outputBlocksDir, wrapped, archiveType);
+                                        } catch (IOException e) {
+                                            PrettyPrint.clearProgress();
+                                            System.err.println(
+                                                    "Failed writing block " + blockNum + ": " + e.getMessage());
+                                            e.printStackTrace();
+                                            System.exit(1);
+                                        }
+                                        // add block hash to merkle tree hashers
+                                        final byte[] blockStreamBlockHash =
+                                                hashBlock(wrappedExp, streamingHasher.computeRootHash());
+                                        streamingHasher.addNodeByHash(blockStreamBlockHash);
+                                        inMemoryTreeHasher.addNodeByHash(blockStreamBlockHash);
+                                        // add the block hash to the registry
+                                        blockRegistry.addBlock(blockNum, blockStreamBlockHash);
+
+                                        printUpdatedProgress(
+                                                recordBlock,
+                                                blocksProcessed,
+                                                lastSpeedCalcBlockTime,
+                                                lastSpeedCalcRealTimeNanos,
+                                                blockNum,
+                                                startNanos,
+                                                totalBlocksToProcess,
+                                                lastReportedMinute);
+                                    } catch (Exception ex) {
                                         PrettyPrint.clearProgress();
-                                        System.err.println("Failed writing block " + blockNum + ": " + e.getMessage());
-                                        e.printStackTrace();
+                                        System.err.println("Failed processing record block in " + dayPath + ": "
+                                                + ex.getMessage());
+                                        ex.printStackTrace();
+                                        addressBookRegistry.saveAddressBookRegistryToJsonFile(addressBookFile);
                                         System.exit(1);
                                     }
-                                    // add block hash to merkle tree hashers
-                                    final byte[] blockStreamBlockHash =
-                                            hashBlock(wrappedExp, streamingHasher.computeRootHash());
-                                    streamingHasher.addNodeByHash(blockStreamBlockHash);
-                                    inMemoryTreeHasher.addNodeByHash(blockStreamBlockHash);
-                                    // add the block hash to the registry
-                                    blockRegistry.addBlock(blockNum, blockStreamBlockHash);
-
-                                    printUpdatedProgress(
-                                            recordBlock,
-                                            blocksProcessed,
-                                            lastSpeedCalcBlockTime,
-                                            lastSpeedCalcRealTimeNanos,
-                                            blockNum,
-                                            startNanos,
-                                            totalBlocksToProcess,
-                                            lastReportedMinute);
-                                } catch (Exception ex) {
-                                    PrettyPrint.clearProgress();
-                                    System.err.println(
-                                            "Failed processing record block in " + dayPath + ": " + ex.getMessage());
-                                    ex.printStackTrace();
-                                    addressBookRegistry.saveAddressBookRegistryToJsonFile(addressBookFile);
-                                    System.exit(1);
-                                }
-                            });
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
+                                });
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
                 }
             }
             // Clear progress line and print summary
@@ -349,6 +449,117 @@ public class ToWrappedBlocksCommand implements Runnable {
      */
     private static @NonNull LocalDate dayPathToLocalDate(Path p) {
         return LocalDate.parse(p.getFileName().toString().substring(0, 10));
+    }
+
+    private static boolean containsRecordFiles(final Path inputDir) {
+        try (Stream<Path> paths = Files.walk(inputDir)) {
+            return paths.filter(Files::isRegularFile).anyMatch(p -> {
+                final String name = p.getFileName().toString().toLowerCase();
+                return name.endsWith(".rcd")
+                        || name.endsWith(".rcd.gz")
+                        || name.endsWith(".rcd_sig")
+                        || name.endsWith(".rcd_sig.gz");
+            });
+        } catch (IOException e) {
+            throw new RuntimeException("Failed scanning input directory for .rcd/.rcd.gz files: " + inputDir, e);
+        }
+    }
+
+    /**
+     * Load record blocks from a directory containing .rcd/.rcd.gz record files, optional sidecars, and signature files.
+     *
+     * <p>Files are grouped by the consensus timestamp embedded in filenames (see {@link RecordFileUtils}).
+     * For each timestamp:
+     * - One primary record file is selected (first non-sidecar .rcd[.gz] in lexicographic order)
+     * - Remaining record files become "other record files"
+     * - All sidecar files become primary sidecar files
+     * - All signature files become signature files
+     */
+    private static List<UnparsedRecordBlock> loadRecordBlocksFromDirectory(final Path inputDir) {
+        final Map<String, RecordFileGroup> groups = new HashMap<>();
+        try (Stream<Path> paths = Files.walk(inputDir)) {
+            paths.filter(Files::isRegularFile).forEach(p -> {
+                final String name = p.getFileName().toString().toLowerCase();
+                final boolean isRecord = name.endsWith(".rcd") || name.endsWith(".rcd.gz");
+                final boolean isSignature = name.endsWith(".rcd_sig") || name.endsWith(".rcd_sig.gz");
+                if (!isRecord && !isSignature) {
+                    return;
+                }
+                final String ts;
+                try {
+                    ts = RecordFileUtils.extractRecordFileTimeStrFromPath(p);
+                } catch (Exception e) {
+                    // ignore files that don't match timestamp pattern
+                    return;
+                }
+                final RecordFileGroup group = groups.computeIfAbsent(ts, k -> new RecordFileGroup());
+                if (isSignature) {
+                    group.signatureFiles.add(p);
+                } else if (isSidecarName(p.getFileName().toString())) {
+                    group.sidecarFiles.add(p);
+                } else {
+                    group.recordFiles.add(p);
+                }
+            });
+        } catch (IOException e) {
+            throw new RuntimeException("Failed reading .rcd/.rcd.gz inputs from " + inputDir, e);
+        }
+
+        final List<String> timestamps = new ArrayList<>(groups.keySet());
+        timestamps.sort(String::compareTo);
+        final List<UnparsedRecordBlock> result = new ArrayList<>(timestamps.size());
+        for (final String ts : timestamps) {
+            final RecordFileGroup group = groups.get(ts);
+            if (group == null || group.recordFiles.isEmpty()) {
+                continue;
+            }
+            group.recordFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
+            group.sidecarFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
+            group.signatureFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
+
+            final Path primaryRecordPath = group.recordFiles.getFirst();
+            final List<Path> otherRecordPaths = group.recordFiles.size() > 1 ? group.recordFiles.subList(1, group.recordFiles.size()) : List.of();
+
+            final Instant recordFileTime = Instant.parse(ts.replace('_', ':'));
+
+            final InMemoryFile primaryRecordFile = new InMemoryFile(primaryRecordPath, readMaybeGzBytes(primaryRecordPath));
+            final List<InMemoryFile> otherRecordFiles = otherRecordPaths.stream()
+                    .map(p -> new InMemoryFile(p, readMaybeGzBytes(p)))
+                    .toList();
+            final List<InMemoryFile> signatureFiles = group.signatureFiles.stream()
+                    .map(p -> new InMemoryFile(p, readMaybeGzBytes(p)))
+                    .toList();
+            final List<InMemoryFile> primarySidecarFiles = group.sidecarFiles.stream()
+                    .map(p -> new InMemoryFile(p, readMaybeGzBytes(p)))
+                    .toList();
+            result.add(UnparsedRecordBlock.newInMemoryBlock(
+                    recordFileTime, primaryRecordFile, otherRecordFiles, signatureFiles, primarySidecarFiles, List.of()));
+        }
+        return result;
+    }
+
+    private static boolean isSidecarName(final String fileName) {
+        // Sidecar files are named like "...Z_01.rcd.gz" (or ".rcd"), and RecordFileUtils treats "Z_" specially.
+        return fileName.contains("Z_") && (fileName.endsWith(".rcd") || fileName.endsWith(".rcd.gz"));
+    }
+
+    private static byte[] readMaybeGzBytes(final Path path) {
+        try {
+            if (path.getFileName().toString().toLowerCase().endsWith(".gz")) {
+                try (InputStream in = new GZIPInputStream(Files.newInputStream(path))) {
+                    return in.readAllBytes();
+                }
+            }
+            return Files.readAllBytes(path);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed reading input file " + path, e);
+        }
+    }
+
+    private static final class RecordFileGroup {
+        private final List<Path> recordFiles = new ArrayList<>();
+        private final List<Path> sidecarFiles = new ArrayList<>();
+        private final List<Path> signatureFiles = new ArrayList<>();
     }
 
     /**
