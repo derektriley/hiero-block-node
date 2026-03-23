@@ -5,6 +5,7 @@ import static org.hiero.block.tools.blocks.AmendmentProvider.createAmendmentProv
 import static org.hiero.block.tools.blocks.model.hashing.BlockStreamBlockHasher.hashBlock;
 import static org.hiero.block.tools.mirrornode.DayBlockInfo.loadDayBlockInfoMap;
 import static org.hiero.block.tools.records.RecordFileDates.FIRST_BLOCK_TIME_INSTANT;
+import static java.time.ZoneOffset.UTC;
 
 import com.hedera.hapi.block.stream.Block;
 import java.io.DataOutputStream;
@@ -16,7 +17,9 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,8 +36,10 @@ import org.hiero.block.tools.days.model.TarZstdDayUtils;
 import org.hiero.block.tools.metadata.MetadataFiles;
 import org.hiero.block.tools.mirrornode.BlockTimeReader;
 import org.hiero.block.tools.mirrornode.DayBlockInfo;
+import org.hiero.block.tools.records.RecordFileUtils;
 import org.hiero.block.tools.records.model.parsed.ParsedRecordBlock;
 import org.hiero.block.tools.records.model.parsed.RecordBlockConverter;
+import org.hiero.block.tools.records.model.unparsed.InMemoryFile;
 import org.hiero.block.tools.records.model.unparsed.UnparsedRecordBlock;
 import org.hiero.block.tools.utils.PrettyPrint;
 import org.jspecify.annotations.NonNull;
@@ -83,7 +88,7 @@ public class ToWrappedBlocksCommand implements Runnable {
 
     @Option(
             names = {"-i", "--input-dir"},
-            description = "Directory of record file tar.zstd days to process")
+            description = "Directory of record file tar.zstd day files OR local .rcd/.rcd.gz record stream files")
     private Path compressedDaysDir = Path.of("compressedDays");
 
     @Option(
@@ -174,30 +179,45 @@ public class ToWrappedBlocksCommand implements Runnable {
             final LocalDate startBlockDate = startBlockDateTime.toLocalDate();
             System.out.println(Ansi.AUTO.string("@|yellow Starting from day:|@ " + startBlockDate));
 
-            // load day paths from the input directory, filtering to just ones newer than the startBlockDate and sorting
-            final List<Path> dayPaths = TarZstdDayUtils.sortedDayPaths(new File[] {compressedDaysDir.toFile()}).stream()
+            // Discover tar.zstd day files first; if none exist, fall back to local .rcd/.rcd.gz files.
+            final List<Path> tarDayPaths = TarZstdDayUtils.sortedDayPaths(new File[] {compressedDaysDir.toFile()}).stream()
                     .filter(p -> {
                         final LocalDate fileDate = dayPathToLocalDate(p);
                         return fileDate.isEqual(startBlockDate) || fileDate.isAfter(startBlockDate);
                     })
                     .sorted(Comparator.comparingLong(p -> dayPathToLocalDate(p).toEpochDay()))
                     .toList();
-            // print range of days to be processed
-            if (dayPaths.isEmpty()) {
-                System.out.println(Ansi.AUTO.string("@|yellow No day files to process after:|@ " + startBlockDate));
-                return;
-            } else {
+            final Map<LocalDate, List<UnparsedRecordBlock>> localRecordBlocksByDay =
+                    tarDayPaths.isEmpty() ? readLocalRecordBlocksByDay(compressedDaysDir, startBlockDate) : Map.of();
+
+            if (!tarDayPaths.isEmpty()) {
                 System.out.println(Ansi.AUTO.string("@|yellow Processing day files from|@ "
-                        + dayPathToLocalDate(dayPaths.getFirst())
+                        + dayPathToLocalDate(tarDayPaths.getFirst())
                         + " @|yellow to|@ "
-                        + dayPathToLocalDate(dayPaths.getLast())));
+                        + dayPathToLocalDate(tarDayPaths.getLast())));
+            } else if (!localRecordBlocksByDay.isEmpty()) {
+                final List<LocalDate> localDays = localRecordBlocksByDay.keySet().stream()
+                        .sorted()
+                        .toList();
+                System.out.println(Ansi.AUTO.string("@|yellow Processing local .rcd/.rcd.gz files from|@ "
+                        + localDays.getFirst()
+                        + " @|yellow to|@ "
+                        + localDays.getLast()));
+            } else {
+                System.out.println(Ansi.AUTO.string(
+                        "@|yellow No tar.zstd day files or local .rcd/.rcd.gz files to process after:|@ "
+                                + startBlockDate));
+                return;
             }
 
             // Progress tracking setup
             final long startNanos = System.nanoTime();
             // Calculate total blocks to process from the last day's info
-            final DayBlockInfo lastDayInfo = dayMap.get(dayPathToLocalDate(dayPaths.getLast()));
-            final long totalBlocksToProcess = lastDayInfo != null ? lastDayInfo.lastBlockNumber - startBlock + 1 : 0;
+            final LocalDate lastProcessingDate = !tarDayPaths.isEmpty()
+                    ? dayPathToLocalDate(tarDayPaths.getLast())
+                    : localRecordBlocksByDay.keySet().stream().max(Comparator.naturalOrder()).orElse(startBlockDate);
+            final DayBlockInfo lastDayInfo = dayMap.get(lastProcessingDate);
+            final long totalBlocksToProcess = lastDayInfo != null ? Math.max(0, lastDayInfo.lastBlockNumber - startBlock + 1) : 0;
             final AtomicLong blocksProcessed = new AtomicLong(0);
             // Track last block time for speed calculation
             final AtomicReference<Instant> lastSpeedCalcBlockTime = new AtomicReference<>();
@@ -256,7 +276,7 @@ public class ToWrappedBlocksCommand implements Runnable {
             final AtomicLong blockCounter = new AtomicLong(startBlock);
             // Iterate over all the days to convert. We have to convert in order and sequentially as we are building new
             // ordered blockchains
-            for (final Path dayPath : dayPaths) {
+            for (final Path dayPath : tarDayPaths) {
                 final LocalDate dayDate = dayPathToLocalDate(dayPath);
                 long currentBlockNumberBeingRead = dayMap.get(dayDate).firstBlockNumber;
                 System.out.println(Ansi.AUTO.string("\n@|yellow Starting processing day:|@ " + dayPath
@@ -346,6 +366,83 @@ public class ToWrappedBlocksCommand implements Runnable {
                     throw new RuntimeException(e);
                 }
             }
+            if (tarDayPaths.isEmpty()) {
+                final List<LocalDate> localDays = localRecordBlocksByDay.keySet().stream()
+                        .sorted()
+                        .toList();
+                for (final LocalDate dayDate : localDays) {
+                    final DayBlockInfo localDayInfo = dayMap.get(dayDate);
+                    long currentBlockNumberBeingRead =
+                            localDayInfo != null ? localDayInfo.firstBlockNumber : blockCounter.get();
+                    System.out.println(Ansi.AUTO.string("\n@|yellow Starting processing local day:|@ " + dayDate
+                            + " @|yellow at block:|@ " + currentBlockNumberBeingRead + " @|"));
+                    if (currentBlockNumberBeingRead > startBlock) {
+                        if (blockCounter.get() != currentBlockNumberBeingRead) {
+                            throw new RuntimeException("Block counter out of sync with day block number for " + dayDate
+                                    + ": " + blockCounter.get() + " != " + currentBlockNumberBeingRead);
+                        }
+                    }
+                    for (final UnparsedRecordBlock unparsedRecordBlock : localRecordBlocksByDay.get(dayDate)) {
+                        if (!unparsedRecordBlock.recordFileTime().isAfter(highestStoredBlockTime)) {
+                            continue;
+                        }
+                        final ParsedRecordBlock recordBlock = unparsedRecordBlock.parse();
+                        try {
+                            final long blockNum = blockCounter.getAndIncrement();
+                            final long blockNumberFromRecordFile =
+                                    recordBlock.recordFile().recordStreamFile().blockNumber();
+                            if (blockNumberFromRecordFile > 0 && blockNum != blockNumberFromRecordFile) {
+                                throw new RuntimeException("Block number mismatch at "
+                                        + recordBlock.blockTime()
+                                        + " in local day "
+                                        + dayDate
+                                        + ": computed blockNum "
+                                        + blockNum
+                                        + " != record file block number "
+                                        + blockNumberFromRecordFile);
+                            }
+                            final Instant blockTime = blockTimeReader.getBlockInstant(blockNum);
+                            Block wrapped = RecordBlockConverter.toBlock(
+                                    recordBlock,
+                                    blockNum,
+                                    blockRegistry.mostRecentBlockHash(),
+                                    streamingHasher.computeRootHash(),
+                                    addressBookRegistry.getAddressBookForBlock(blockTime),
+                                    amendmentProvider);
+                            try {
+                                BlockWriter.writeBlock(outputBlocksDir, wrapped, archiveType);
+                            } catch (IOException e) {
+                                PrettyPrint.clearProgress();
+                                System.err.println("Failed writing block " + blockNum + ": " + e.getMessage());
+                                e.printStackTrace();
+                                System.exit(1);
+                            }
+                            final byte[] blockStreamBlockHash = hashBlock(wrapped);
+                            streamingHasher.addNodeByHash(blockStreamBlockHash);
+                            inMemoryTreeHasher.addNodeByHash(blockStreamBlockHash);
+                            blockRegistry.addBlock(blockNum, blockStreamBlockHash);
+                            jumpstartBlockNumber.set(blockNum);
+                            jumpstartBlockHash.set(blockStreamBlockHash);
+                            printUpdatedProgress(
+                                    recordBlock,
+                                    blocksProcessed,
+                                    lastSpeedCalcBlockTime,
+                                    lastSpeedCalcRealTimeNanos,
+                                    blockNum,
+                                    startNanos,
+                                    totalBlocksToProcess,
+                                    lastReportedMinute);
+                        } catch (Exception ex) {
+                            PrettyPrint.clearProgress();
+                            System.err.println(
+                                    "Failed processing local record block in day " + dayDate + ": " + ex.getMessage());
+                            ex.printStackTrace();
+                            addressBookRegistry.saveAddressBookRegistryToJsonFile(addressBookFile);
+                            System.exit(1);
+                        }
+                    }
+                }
+            }
             // Clear progress line and print summary
             PrettyPrint.clearProgress();
             System.out.println("Conversion complete. Blocks written: " + blocksProcessed.get());
@@ -369,6 +466,56 @@ public class ToWrappedBlocksCommand implements Runnable {
      */
     private static @NonNull LocalDate dayPathToLocalDate(Path p) {
         return LocalDate.parse(p.getFileName().toString().substring(0, 10));
+    }
+
+    private static Map<LocalDate, List<UnparsedRecordBlock>> readLocalRecordBlocksByDay(
+            Path inputDir, LocalDate startBlockDate) {
+        final LinkedHashMap<String, Path> uniqueRecordFilesByTime = new LinkedHashMap<>();
+        try (Stream<Path> walk = Files.walk(inputDir)) {
+            walk.filter(Files::isRegularFile)
+                    .filter(ToWrappedBlocksCommand::isRecordFile)
+                    .sorted(Comparator.comparing(RecordFileUtils::extractRecordFileTimeStrFromPath)
+                            .thenComparing(Path::toString))
+                    .forEach(p -> uniqueRecordFilesByTime.putIfAbsent(
+                            RecordFileUtils.extractRecordFileTimeStrFromPath(p), p));
+        } catch (IOException e) {
+            throw new RuntimeException("Failed scanning local record files from " + inputDir, e);
+        }
+        final Map<LocalDate, List<UnparsedRecordBlock>> blocksByDay = new LinkedHashMap<>();
+        uniqueRecordFilesByTime.values().forEach(path -> {
+            final LocalDateTime consensusTime = RecordFileUtils.extractRecordFileTimeFromPath(path);
+            final LocalDate day = consensusTime.toLocalDate();
+            if (day.isBefore(startBlockDate)) {
+                return;
+            }
+            final byte[] recordFileData;
+            try {
+                if (path.getFileName().toString().endsWith(".gz")) {
+                    try (java.util.zip.GZIPInputStream in =
+                            new java.util.zip.GZIPInputStream(Files.newInputStream(path))) {
+                        recordFileData = in.readAllBytes();
+                    }
+                } else {
+                    recordFileData = Files.readAllBytes(path);
+                }
+            } catch (IOException e) {
+                throw new RuntimeException("Failed reading local record file " + path, e);
+            }
+            final UnparsedRecordBlock block = UnparsedRecordBlock.newInMemoryBlock(
+                    consensusTime.toInstant(UTC),
+                    new InMemoryFile(path, recordFileData),
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    List.of());
+            blocksByDay.computeIfAbsent(day, ignored -> new ArrayList<>()).add(block);
+        });
+        return blocksByDay;
+    }
+
+    private static boolean isRecordFile(Path path) {
+        final String name = path.getFileName().toString().toLowerCase();
+        return name.endsWith(".rcd") || name.endsWith(".rcd.gz");
     }
 
     /**
